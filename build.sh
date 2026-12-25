@@ -2,7 +2,7 @@
 set -euo pipefail
 
 CFLAGS="-Wall -Wextra -Wpedantic"
-ODINFLAGS=""
+ODINFLAGS="-vet"
 
 if [[ -n "${RELEASE:-}" ]]; then
     CFLAGS="$CFLAGS -O3 -flto"
