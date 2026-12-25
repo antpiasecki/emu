@@ -108,22 +108,86 @@ disassemble_ins :: proc(exe: ^Executable, off: u64) {
 			bad_ins(ins_i)
 		}
 	case:
-		fmt.printfln("??? unrecognized: %07b", ins_i.opcode)
+		fmt.printfln("??? \x1b[31munrecognized: %07b\x1b[0m", ins_i.opcode)
 	}
 }
 
+// https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html#rvc-instr-table0
 disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
-	// https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html
 	ins, ok2 := endian.get_u16(exe.data[off:], .Little)
 	if !ok2 do fmt.panicf("failed to read C instruction")
 
 	fmt.printf("%8x:  %04x       ", off + exe.base_address, ins)
 
-	fmt.printfln(
-		"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b\x1b[0m",
-		ins & 0b11,
-		(ins >> 13) & 0b111,
-	)
+	opcode := ins & 0b11
+	funct3 := (ins >> 13) & 0b111
+
+	if ins == 0 {
+		fmt.printfln("\x1b[31minvalid instruction\x1b[0m")
+	} else if opcode == 0b01 && funct3 == 0b011 && (ins >> 7) & 0b11111 == 2 {
+		imm := u32((ins >> 12) & 0b1) << 9
+		imm |= u32((ins >> 3) & 0b111) << 7
+		imm |= u32((ins >> 5) & 0b1) << 6
+		imm |= u32((ins >> 2) & 0b1) << 5
+		imm |= u32((ins >> 6) & 0b1) << 4
+		if imm & 0b1000000000 != 0 {
+			imm |= 0b11111111111111111111110000000000
+		}
+		fmt.printfln("c.addi16sp sp,%v", i32(imm))
+	} else if opcode == 0b10 && funct3 == 0b111 {
+		rs2 := (ins >> 2) & 0b11111
+		imm := (((ins >> 7) & 0b111) << 6) | (((ins >> 10) & 0b111) << 3)
+		fmt.printfln("c.sdsp %v,%v(sp)", REGS[rs2], imm)
+	} else if opcode == 0b00 && funct3 == 0b000 {
+		rd := 8 + ((ins >> 2) & 0b111)
+		imm :=
+			(((ins >> 11) & 0x3) << 4) |
+			(((ins >> 7) & 0xF) << 6) |
+			(((ins >> 6) & 0x1) << 2) |
+			(((ins >> 5) & 0x1) << 3)
+		fmt.printfln("c.addi4spn %v,sp,%v", REGS[rd], imm)
+	} else if opcode == 0b10 && funct3 == 0b100 {
+		bit12 := (ins >> 12) & 0b1
+		rs1 := (ins >> 7) & 0b11111
+		rs2 := (ins >> 2) & 0b11111
+
+		if bit12 == 0 {
+			if rs2 == 0 {
+				fmt.printfln("c.jr %v", REGS[rs1])
+			} else {
+				fmt.printfln("c.mv %v,%v", REGS[rs1], REGS[rs2])
+			}
+		} else {
+			fmt.printfln(
+				"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b bit12: %b\x1b[0m",
+				opcode,
+				funct3,
+				bit12,
+			)
+		}
+	} else if opcode == 0b10 && funct3 == 0b011 {
+		rd := (ins >> 7) & 0b11111
+		imm := ((ins >> 7) & 0x20) | ((ins >> 2) & 0b11000) | ((ins << 4) & 0b111000000)
+		fmt.printfln("c.ldsp %v,%v(sp)", REGS[rd], imm)
+	} else if opcode == 0b01 && funct3 == 0b000 {
+		rd := (ins >> 7) & 0b11111
+		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
+		if rd == 0 {
+			fmt.printfln("c.nop")
+		} else {
+			fmt.printfln("c.addi %v,%v", REGS[rd], i64(imm))
+		}
+	} else if opcode == 0b01 && funct3 == 0b010 {
+		rd := (ins >> 7) & 0b11111
+		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
+		fmt.printfln("c.li %v,%v", REGS[rd], i64(imm))
+	} else {
+		fmt.printfln(
+			"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b\x1b[0m",
+			opcode,
+			funct3,
+		)
+	}
 }
 
 //odinfmt: disable
@@ -200,8 +264,8 @@ get_imm_i :: proc(ins: InsI) -> i64 {
 get_imm_b :: proc(ins: InsB) -> u64 {
 	imm :=
 		u32(ins.imm12) << 12 | u32(ins.imm11) << 11 | u32(ins.imm10_5) << 5 | u32(ins.imm4_1) << 1
-	if imm & 0x1000 != 0 {
-		imm |= 0xffffe000
+	if imm & 0b1000000000000 != 0 {
+		imm |= 0b11111111111111111110000000000000
 	}
 	return u64(i32(imm))
 }
@@ -212,16 +276,16 @@ get_imm_j :: proc(ins: InsJ) -> u64 {
 		u32(ins.imm19_12) << 12 |
 		u32(ins.imm11) << 11 |
 		u32(ins.imm10_1) << 1
-	if imm & 0x100000 != 0 {
-		imm |= 0xffe00000
+	if imm & 0b100000000000000000000 != 0 {
+		imm |= 0b11111111111000000000000000000000
 	}
 	return u64(i32(imm))
 }
 
 get_imm_s :: proc(ins: InsS) -> i64 {
 	imm := u32(ins.imm11_5) << 5 | u32(ins.imm4_0)
-	if imm & 0x800 != 0 {
-		imm |= 0xfffff000
+	if imm & 0b100000000000 != 0 {
+		imm |= 0b11111111111111111111000000000000
 	}
 	return i64(i32(imm))
 }
