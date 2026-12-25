@@ -8,8 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define READ_U8() m->memory[m->pc++]
-#define READ_U16() (READ_U8() | (READ_U8() << 8))
+#define READ_U8() mos6502_read_u8(m)
+#define READ_U16() mos6502_read_u16(m)
 
 #define FLAG_N 0x80
 #define FLAG_V 0x40
@@ -61,6 +61,14 @@ void mos6502_mem_write(MOS6502 *m, uint16_t addr, uint8_t v) {
   if (0x0400 <= addr && addr < 0x0600) {
     m->display_modified_this_cycle = 1;
   }
+}
+
+static inline uint8_t mos6502_read_u8(MOS6502 *m) { return m->memory[m->pc++]; }
+
+static inline uint16_t mos6502_read_u16(MOS6502 *m) {
+  uint8_t lo = mos6502_read_u8(m);
+  uint8_t hi = mos6502_read_u8(m);
+  return (uint16_t)(lo | (hi << 8));
 }
 
 void mos6502_step(MOS6502 *m) {
