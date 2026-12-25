@@ -5,12 +5,17 @@ import "core:fmt"
 import "core:os"
 
 main :: proc() {
+	if len(os.args) < 2 {
+		fmt.eprintfln("Usage: riscv <program>")
+		os.exit(1)
+	}
+
 	if elf_version(EV_CURRENT) == 0 {
 		fmt.panicf("failed to initialize libelf")
 	}
 
 	exe: Executable
-	if !load_executable("./test", &exe) {
+	if !load_executable(os.args[1], &exe) {
 		fmt.panicf("failed to load executable")
 	}
 
@@ -19,82 +24,110 @@ main :: proc() {
 
 // https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html
 disassemble :: proc(exe: ^Executable) {
-	off := exe.entrypoint - exe.base_address
+	off := exe.code_start
 
-	for off < exe.code_size {
-		ins, ok := endian.get_u32(exe.data[off:], .Little)
-		if !ok do fmt.panicf("failed to read instruction")
-		defer off += 4
-
-		fmt.printf("%8x:  %08x   ", off + exe.base_address, ins)
-
-		if ins & 0b11 != 0b11 {
-			fmt.eprintfln("??? compressed instructions unimplemented")
-			continue
-		}
-
-		ins_i := transmute(InsI)ins
-		ins_u := transmute(InsU)ins
-		ins_b := transmute(InsB)ins
-		ins_r := transmute(InsR)ins
-		ins_j := transmute(InsJ)ins
-
-		switch ins_i.opcode {
-		case 0b0010011:
-			switch ins_i.funct3 {
-			case 0b000:
-				fmt.printfln("addi %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
-			case:
-				bad_ins(ins_i)
-			}
-		case 0b0010111:
-			fmt.printfln("auipc %v,%v", REGS[ins_u.rd], ins_u.imm)
-		case 0b1110011:
-			if ins_i.funct3 == 0b000 && ins_i.imm == 0b000000000000 {
-				fmt.printfln("ecall")
-			} else {
-				bad_ins(ins_u)
-			}
-		case 0b1100011:
-			target := off + exe.base_address + get_imm(ins_b)
-			switch ins_b.funct3 {
-			case 0b000:
-				fmt.printfln("beq %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
-			case 0b001:
-				fmt.printfln("bne %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
-			case:
-				bad_ins(ins_b)
-			}
-		case 0b0110011:
-			if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b00000000 {
-				fmt.printfln("add %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
-			} else if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0100000 {
-				fmt.printfln("sub %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
-			} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000001 {
-				fmt.printfln("divu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
-			} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
-				fmt.printfln("remu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
-			} else {
-				bad_ins(ins_r)
-			}
-		case 0b1101111:
-			target := off + exe.base_address + get_imm(ins_j)
-			fmt.printfln("jal %v,0x%x", REGS[ins_j.rd], target)
-		case 0b0100011:
-			switch ins_b.funct3 {
-			case 0b000:
-				fmt.printfln("sb %v,%v(%v)", REGS[ins_b.rs2], get_imm(ins_b), REGS[ins_b.rs1])
-			case:
-				bad_ins(ins_b)
-			}
-		case:
-			fmt.eprintfln("??? unrecognized opcode: %07b", ins_i.opcode)
+	for off < exe.code_start + exe.code_size {
+		if exe.data[off] & 0b11 != 0b11 {
+			disassemble_c_ins(exe, off)
+			off += 2
+		} else {
+			disassemble_ins(exe, off)
+			off += 4
 		}
 	}
 }
 
+disassemble_ins :: proc(exe: ^Executable, off: u64) {
+	ins, ok := endian.get_u32(exe.data[off:], .Little)
+	if !ok do fmt.panicf("failed to read instruction")
+
+	fmt.printf("%8x:  %08x   ", off + exe.base_address, ins)
+
+	ins_i := transmute(InsI)ins
+	ins_u := transmute(InsU)ins
+	ins_b := transmute(InsB)ins
+	ins_r := transmute(InsR)ins
+	ins_j := transmute(InsJ)ins
+	ins_s := transmute(InsS)ins
+
+	switch ins_i.opcode {
+	case 0b0010011:
+		switch ins_i.funct3 {
+		case 0b000:
+			fmt.printfln("addi %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+		case:
+			bad_ins(ins_i)
+		}
+	case 0b0010111:
+		fmt.printfln("auipc %v,%v", REGS[ins_u.rd], ins_u.imm)
+	case 0b1110011:
+		if ins_i.funct3 == 0b000 && ins_i.imm == 0b000000000000 {
+			fmt.printfln("ecall")
+		} else {
+			bad_ins(ins_u)
+		}
+	case 0b1100011:
+		target := off + exe.base_address + get_imm(ins_b)
+		switch ins_b.funct3 {
+		case 0b000:
+			fmt.printfln("beq %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+		case 0b001:
+			fmt.printfln("bne %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+		case:
+			bad_ins(ins_b)
+		}
+	case 0b0110011:
+		if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b00000000 {
+			fmt.printfln("add %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0100000 {
+			fmt.printfln("sub %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("divu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("remu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else {
+			bad_ins(ins_r)
+		}
+	case 0b1101111:
+		target := off + exe.base_address + get_imm(ins_j)
+		fmt.printfln("jal %v,0x%x", REGS[ins_j.rd], target)
+	case 0b0100011:
+		switch ins_b.funct3 {
+		case 0b000:
+			fmt.printfln("sb %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
+		case 0b011:
+			fmt.printfln("sd %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
+		case:
+			bad_ins(ins_s)
+		}
+	case 0b0000011:
+		switch ins_b.funct3 {
+		case 0b011:
+			fmt.printfln("ld %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
+		case:
+			bad_ins(ins_i)
+		}
+	case:
+		fmt.printfln("??? unrecognized: %07b", ins_i.opcode)
+	}
+}
+
+disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
+	// https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html
+	ins, ok2 := endian.get_u16(exe.data[off:], .Little)
+	if !ok2 do fmt.panicf("failed to read C instruction")
+
+	fmt.printf("%8x:  %04x       ", off + exe.base_address, ins)
+
+	fmt.printfln(
+		"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b\x1b[0m",
+		ins & 0b11,
+		(ins >> 13) & 0b111,
+	)
+}
+
 //odinfmt: disable
-REGS := []string {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0/fp",
+REGS := []string {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0",
                   "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2",
                   "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3",
                   "t4", "t5", "t6"}
@@ -144,10 +177,20 @@ InsJ :: bit_field u32 {
 	imm20:    u8  | 1,
 }
 
+InsS :: bit_field u32 {
+	opcode:  u8 | 7,
+	imm4_0:  u8 | 5,
+	funct3:  u8 | 3,
+	rs1:     u8 | 5,
+	rs2:     u8 | 5,
+	imm11_5: u8 | 7,
+}
+
 get_imm :: proc {
 	get_imm_i,
 	get_imm_j,
 	get_imm_b,
+	get_imm_s,
 }
 
 get_imm_i :: proc(ins: InsI) -> i64 {
@@ -175,16 +218,25 @@ get_imm_j :: proc(ins: InsJ) -> u64 {
 	return u64(i32(imm))
 }
 
+get_imm_s :: proc(ins: InsS) -> i64 {
+	imm := u32(ins.imm11_5) << 5 | u32(ins.imm4_0)
+	if imm & 0x800 != 0 {
+		imm |= 0xfffff000
+	}
+	return i64(i32(imm))
+}
+
 bad_ins :: proc {
 	bad_ins_i,
 	bad_ins_u,
 	bad_ins_b,
 	bad_ins_r,
+	bad_ins_s,
 }
 
 bad_ins_i :: proc(ins: InsI) {
-	fmt.eprintfln(
-		"??? unrecognized opcode=%07b I-type: funct3=%03b imm=%012b",
+	fmt.printfln(
+		"??? \x1b[31munrecognized opcode: %07b I-type: funct3: %03b imm: %012b\x1b[0m",
 		ins.opcode,
 		ins.funct3,
 		ins.imm,
@@ -192,25 +244,38 @@ bad_ins_i :: proc(ins: InsI) {
 }
 
 bad_ins_u :: proc(ins: InsU) {
-	fmt.eprintfln("??? unrecognized U-type: opcode=%07b", ins.opcode)
+	fmt.printfln("??? \x1b[31munrecognized U-type: opcode: %07b\x1b[0m", ins.opcode)
 }
 
 bad_ins_b :: proc(ins: InsB) {
-	fmt.eprintfln("??? unrecognized B-type: opcode=%07b funct3=%03b", ins.opcode, ins.funct3)
+	fmt.printfln(
+		"??? \x1b[31munrecognized B-type: opcode: %07b funct3: %03b\x1b[0m",
+		ins.opcode,
+		ins.funct3,
+	)
 }
 
 bad_ins_r :: proc(ins: InsR) {
-	fmt.eprintfln(
-		"??? unrecognized R-type: opcode=%07b funct3=%03b funct7=%07b",
+	fmt.printfln(
+		"??? \x1b[31munrecognized R-type: opcode: %07b funct3: %03b funct7: %07b\x1b[0m",
 		ins.opcode,
 		ins.funct3,
 		ins.funct7,
 	)
 }
 
+bad_ins_s :: proc(ins: InsS) {
+	fmt.printfln(
+		"??? \x1b[31munrecognized S-type: opcode: %07b funct3: %03b\x1b[0m",
+		ins.opcode,
+		ins.funct3,
+	)
+}
+
 Executable :: struct {
 	entrypoint:   u64,
 	base_address: u64,
+	code_start:   u64,
 	code_size:    u64,
 	data:         []byte,
 }
@@ -250,7 +315,18 @@ load_executable :: proc(path: string, exe: ^Executable) -> (ok: bool) {
 	for i in 0 ..< i32(n) {
 		if gelf_getphdr(elf, i, &ph) != nil && ph.p_type == PT_LOAD && ph.p_flags & PF_X != 0 {
 			exe.base_address = ph.p_vaddr - ph.p_offset
-			exe.code_size = ph.p_offset + ph.p_filesz
+			break
+		}
+	}
+
+	shstrndx: u64
+	elf_getshdrstrndx(elf, &shstrndx)
+	sh: GElf_Shdr
+	for scn := elf_nextscn(elf, nil); scn != nil; scn = elf_nextscn(elf, scn) {
+		if gelf_getshdr(scn, &sh) != nil &&
+		   cstring(elf_strptr(elf, shstrndx, u64(sh.sh_name))) == ".text" {
+			exe.code_start = sh.sh_addr
+			exe.code_size = sh.sh_size
 			break
 		}
 	}
@@ -269,6 +345,10 @@ foreign libelf {
 	gelf_getehdr :: proc(elf: rawptr, dst: ^GElf_Ehdr) -> ^GElf_Ehdr ---
 	elf_getphdrnum :: proc(elf: rawptr, dst: ^u64) -> i32 ---
 	gelf_getphdr :: proc(elf: rawptr, index: i32, dst: ^GElf_Phdr) -> ^GElf_Phdr ---
+	elf_getshdrstrndx :: proc(elf: rawptr, dst: ^u64) -> i32 ---
+	elf_nextscn :: proc(elf: rawptr, scn: rawptr) -> rawptr ---
+	gelf_getshdr :: proc(scn: rawptr, dst: rawptr) -> rawptr ---
+	elf_strptr :: proc(elf: rawptr, index: u64, offset: u64) -> [^]u8 ---
 }
 
 EV_CURRENT :: 1
@@ -303,4 +383,17 @@ GElf_Phdr :: struct {
 	p_filesz: u64,
 	p_memsz:  u64,
 	p_align:  u64,
+}
+
+GElf_Shdr :: struct {
+	sh_name:      u32,
+	sh_type:      u32,
+	sh_flags:     u64,
+	sh_addr:      u64,
+	sh_offset:    u64,
+	sh_size:      u64,
+	sh_link:      u32,
+	sh_info:      u32,
+	sh_addralign: u64,
+	sh_entsize:   u64,
 }
