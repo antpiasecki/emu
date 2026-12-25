@@ -52,9 +52,20 @@ disassemble_ins :: proc(exe: ^Executable, off: u64) {
 
 	switch ins_i.opcode {
 	case 0b0010011:
+		shamt := (ins >> 20) & 0b111111
 		switch ins_i.funct3 {
 		case 0b000:
 			fmt.printfln("addi %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+		case 0b001:
+			fmt.printfln("slli %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], shamt)
+		case 0b011:
+			fmt.printfln("sltiu %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+		case 0b100:
+			fmt.printfln("xori %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+		case 0b101:
+			fmt.printfln("srli %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], shamt)
+		case 0b111:
+			fmt.printfln("andi %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
 		case:
 			bad_ins(ins_i)
 		}
@@ -73,16 +84,36 @@ disassemble_ins :: proc(exe: ^Executable, off: u64) {
 			fmt.printfln("beq %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
 		case 0b001:
 			fmt.printfln("bne %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+		case 0b100:
+			fmt.printfln("blt %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+		case 0b101:
+			fmt.printfln("bge %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+		case 0b110:
+			fmt.printfln("bltu %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+		case 0b111:
+			fmt.printfln("bgeu %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
 		case:
 			bad_ins(ins_b)
 		}
 	case 0b0110011:
 		if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b00000000 {
 			fmt.printfln("add %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("mul %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
 		} else if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0100000 {
 			fmt.printfln("sub %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b001 && ins_r.funct7 == 0b0000000 {
+			fmt.printfln("sll %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b100 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("div %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000000 {
+			fmt.printfln("srl %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0100000 {
+			fmt.printfln("sra %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000001 {
 			fmt.printfln("divu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b110 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("rem %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
 		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
 			fmt.printfln("remu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
 		} else {
@@ -95,6 +126,8 @@ disassemble_ins :: proc(exe: ^Executable, off: u64) {
 		switch ins_b.funct3 {
 		case 0b000:
 			fmt.printfln("sb %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
+		case 0b010:
+			fmt.printfln("sw %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
 		case 0b011:
 			fmt.printfln("sd %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
 		case:
@@ -104,9 +137,42 @@ disassemble_ins :: proc(exe: ^Executable, off: u64) {
 		switch ins_b.funct3 {
 		case 0b011:
 			fmt.printfln("ld %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
+		case 0b010:
+			fmt.printfln("lw %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
+		case 0b100:
+			fmt.printfln("lbu %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
 		case:
 			bad_ins(ins_i)
 		}
+	case 0b0111011:
+		if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("mulw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b001 && ins_r.funct7 == 0b0000000 {
+			fmt.printfln("sllw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b100 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("divw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000000 {
+			fmt.printfln("srlw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0100000 {
+			fmt.printfln("sraw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("divuw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b110 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("remw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
+			fmt.printfln("remuw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+		} else {
+			bad_ins(ins_r)
+		}
+	case 0b0011011:
+		switch ins_r.funct3 {
+		case 0b000:
+			fmt.printfln("addiw %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+		case:
+			bad_ins(ins_i)
+		}
+	case 0b0110111:
+		fmt.printfln("lui %v,0x%x", REGS[ins_u.rd], ins_u.imm)
 	case:
 		fmt.printfln("??? \x1b[31munrecognized: %07b\x1b[0m", ins_i.opcode)
 	}
@@ -141,10 +207,10 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 	} else if opcode == 0b00 && funct3 == 0b000 {
 		rd := 8 + ((ins >> 2) & 0b111)
 		imm :=
-			(((ins >> 11) & 0x3) << 4) |
-			(((ins >> 7) & 0xF) << 6) |
-			(((ins >> 6) & 0x1) << 2) |
-			(((ins >> 5) & 0x1) << 3)
+			(((ins >> 11) & 0b11) << 4) |
+			(((ins >> 7) & 0b1111) << 6) |
+			(((ins >> 6) & 0b1) << 2) |
+			(((ins >> 5) & 0b1) << 3)
 		fmt.printfln("c.addi4spn %v,sp,%v", REGS[rd], imm)
 	} else if opcode == 0b10 && funct3 == 0b100 {
 		bit12 := (ins >> 12) & 0b1
@@ -158,16 +224,17 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 				fmt.printfln("c.mv %v,%v", REGS[rs1], REGS[rs2])
 			}
 		} else {
-			fmt.printfln(
-				"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b bit12: %b\x1b[0m",
-				opcode,
-				funct3,
-				bit12,
-			)
+			if rs1 == 0 && rs2 == 0 {
+				fmt.printfln("c.ebreak")
+			} else if rs2 == 0 {
+				fmt.printfln("c.jalr %v", REGS[rs1])
+			} else {
+				fmt.printfln("c.add %v,%v", REGS[rs1], REGS[rs2])
+			}
 		}
 	} else if opcode == 0b10 && funct3 == 0b011 {
 		rd := (ins >> 7) & 0b11111
-		imm := ((ins >> 7) & 0x20) | ((ins >> 2) & 0b11000) | ((ins << 4) & 0b111000000)
+		imm := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11000) | ((ins << 4) & 0b111000000)
 		fmt.printfln("c.ldsp %v,%v(sp)", REGS[rd], imm)
 	} else if opcode == 0b01 && funct3 == 0b000 {
 		rd := (ins >> 7) & 0b11111
@@ -181,6 +248,63 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 		rd := (ins >> 7) & 0b11111
 		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
 		fmt.printfln("c.li %v,%v", REGS[rd], i64(imm))
+	} else if opcode == 0b01 && funct3 == 0b001 {
+		rd := (ins >> 7) & 0b11111
+		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
+		fmt.printfln("c.addiw %v,%v", REGS[rd], i64(imm))
+	} else if opcode == 0b01 && funct3 == 0b111 {
+		rs1 := 8 + ((ins >> 7) & 0b111)
+		imm :=
+			i32(
+				((ins >> 7) & 0b11000) |
+				((ins << 1) & 0b11000000) |
+				((ins >> 2) & 0b110) |
+				((ins << 3) & 0b100000),
+			) -
+			i32((ins >> 4) & 0b100000000)
+		fmt.printfln("c.bnez %v,%v", REGS[rs1], i64(imm))
+	} else if opcode == 0b01 && funct3 == 0b110 {
+		rs1 := 8 + ((ins >> 7) & 0b111)
+		imm :=
+			i32(
+				((ins >> 7) & 0b11000) |
+				((ins << 1) & 0b11000000) |
+				((ins >> 2) & 0b110) |
+				((ins << 3) & 0b100000),
+			) -
+			i32((ins >> 4) & 0b100000000)
+		fmt.printfln("c.beqz %v,%v", REGS[rs1], i64(imm))
+	} else if opcode == 0b01 && funct3 == 0b101 {
+		imm :=
+			i32(
+				((ins >> 7) & 0b10000) |
+				((ins >> 1) & 0b1100000000) |
+				((ins << 2) & 0b10000000000) |
+				((ins >> 1) & 0b1000000) |
+				((ins << 1) & 0b10000000) |
+				((ins >> 2) & 0b1110) |
+				((ins << 3) & 0b100000),
+			) -
+			i32((ins >> 1) & 0b100000000000)
+		fmt.printfln("c.j %v", i64(imm))
+	} else if opcode == 0b10 && funct3 == 0b000 {
+		rd := (ins >> 7) & 0b11111
+		shamt := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111)
+		fmt.printfln("c.slli %v,%v", REGS[rd], shamt)
+	} else if opcode == 0b01 && funct3 == 0b100 {
+		bits10_11 := (ins >> 10) & 0b11
+		if bits10_11 == 0b00 {
+			rd := 0b1000 + ((ins >> 7) & 0b111)
+			shamt := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111)
+			fmt.println("c.srli %v,%v", REGS[rd], shamt)
+		} else {
+			fmt.printfln(
+				"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b bits10_11: %02b\x1b[0m",
+				opcode,
+				funct3,
+				bits10_11,
+			)
+		}
 	} else {
 		fmt.printfln(
 			"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b\x1b[0m",
@@ -300,7 +424,7 @@ bad_ins :: proc {
 
 bad_ins_i :: proc(ins: InsI) {
 	fmt.printfln(
-		"??? \x1b[31munrecognized opcode: %07b I-type: funct3: %03b imm: %012b\x1b[0m",
+		"??? \x1b[31munrecognized I-type: opcode: %07b funct3: %03b imm: %012b\x1b[0m",
 		ins.opcode,
 		ins.funct3,
 		ins.imm,
