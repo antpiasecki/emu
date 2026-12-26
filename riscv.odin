@@ -19,30 +19,33 @@ main :: proc() {
 		fmt.panicf("failed to load executable")
 	}
 
-	disassemble(&exe)
-}
-
-// https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html
-disassemble :: proc(exe: ^Executable) {
-	off := exe.code_start
-
-	for off < exe.code_start + exe.code_size {
-		if exe.data[off] & 0b11 != 0b11 {
-			disassemble_c_ins(exe, off)
-			off += 2
-		} else {
-			disassemble_ins(exe, off)
-			off += 4
-		}
+	pos := exe.code_start
+	for pos < exe.code_start + exe.code_size {
+		ins, offset := decode(exe.data[pos:])
+		disassemble(ins, pos + exe.base_address)
+		pos += offset
 	}
 }
 
-disassemble_ins :: proc(exe: ^Executable, off: u64) {
-	ins, ok := endian.get_u32(exe.data[off:], .Little)
-	if !ok do fmt.panicf("failed to read instruction")
+// https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html
+decode :: proc(b: []byte) -> (out: Ins, offset: u64) {
+	if b[0] & 0b11 != 0b11 {
+		ins, ok := endian.get_u16(b, .Little)
+		if !ok do fmt.panicf("failed to read instruction")
+		return decode_c_ins(ins), 2
+	} else {
+		ins, ok := endian.get_u32(b, .Little)
+		if !ok do fmt.panicf("failed to read instruction")
+		return decode_ins(ins), 4
+	}
+}
 
-	fmt.printf("%8x:  %08x   ", off + exe.base_address, ins)
-
+decode_ins :: proc(ins: u32) -> Ins {
+	out := Ins {
+		op   = .Invalid,
+		is_c = false,
+		raw  = ins,
+	}
 	ins_i := transmute(InsI)ins
 	ins_u := transmute(InsU)ins
 	ins_b := transmute(InsB)ins
@@ -53,144 +56,153 @@ disassemble_ins :: proc(exe: ^Executable, off: u64) {
 	switch ins_i.opcode {
 	case 0b0010011:
 		shamt := (ins >> 20) & 0b111111
+		out.rd = ins_i.rd
+		out.rs1 = ins_i.rs1
+		out.imm = get_imm(ins_i)
 		switch ins_i.funct3 {
 		case 0b000:
-			fmt.printfln("addi %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+			out.op = .addi
 		case 0b001:
-			fmt.printfln("slli %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], shamt)
+			out.op = .slli
+			out.imm = i32(shamt)
 		case 0b011:
-			fmt.printfln("sltiu %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+			out.op = .sltiu
 		case 0b100:
-			fmt.printfln("xori %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
+			out.op = .xori
 		case 0b101:
-			fmt.printfln("srli %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], shamt)
+			out.op = .srli
+			out.imm = i32(shamt)
 		case 0b111:
-			fmt.printfln("andi %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
-		case:
-			bad_ins(ins_i)
+			out.op = .andi
 		}
 	case 0b0010111:
-		fmt.printfln("auipc %v,%v", REGS[ins_u.rd], ins_u.imm)
+		out.rd = ins_u.rd
+		out.imm = i32(ins_u.imm)
+		out.op = .auipc
 	case 0b1110011:
 		if ins_i.funct3 == 0b000 && ins_i.imm == 0b000000000000 {
-			fmt.printfln("ecall")
-		} else {
-			bad_ins(ins_u)
+			out.op = .ecall
 		}
 	case 0b1100011:
-		target := off + exe.base_address + get_imm(ins_b)
+		out.rs1 = ins_b.rs1
+		out.rs2 = ins_b.rs2
+		out.imm = get_imm(ins_b)
 		switch ins_b.funct3 {
 		case 0b000:
-			fmt.printfln("beq %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+			out.op = .beq
 		case 0b001:
-			fmt.printfln("bne %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+			out.op = .bne
 		case 0b100:
-			fmt.printfln("blt %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+			out.op = .blt
 		case 0b101:
-			fmt.printfln("bge %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+			out.op = .bge
 		case 0b110:
-			fmt.printfln("bltu %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
+			out.op = .bltu
 		case 0b111:
-			fmt.printfln("bgeu %v,%v,0x%x", REGS[ins_b.rs1], REGS[ins_b.rs2], target)
-		case:
-			bad_ins(ins_b)
+			out.op = .bgeu
 		}
 	case 0b0110011:
+		out.rd = ins_r.rd
+		out.rs1 = ins_r.rs1
+		out.rs2 = ins_r.rs2
 		if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b00000000 {
-			fmt.printfln("add %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .add
 		} else if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("mul %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .mul
 		} else if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0100000 {
-			fmt.printfln("sub %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .sub
 		} else if ins_r.funct3 == 0b001 && ins_r.funct7 == 0b0000000 {
-			fmt.printfln("sll %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .sll
 		} else if ins_r.funct3 == 0b100 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("div %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .div
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000000 {
-			fmt.printfln("srl %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .srl
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0100000 {
-			fmt.printfln("sra %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .sra
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("divu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .divu
 		} else if ins_r.funct3 == 0b110 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("rem %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .rem
 		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("remu %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
-		} else {
-			bad_ins(ins_r)
+			out.op = .remu
 		}
 	case 0b1101111:
-		target := off + exe.base_address + get_imm(ins_j)
-		fmt.printfln("jal %v,0x%x", REGS[ins_j.rd], target)
+		out.rd = ins_j.rd
+		out.imm = get_imm(ins_j)
+		out.op = .jal
 	case 0b0100011:
+		out.rs1 = ins_s.rs1
+		out.rs2 = ins_s.rs2
+		out.imm = get_imm(ins_s)
 		switch ins_b.funct3 {
 		case 0b000:
-			fmt.printfln("sb %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
+			out.op = .sb
 		case 0b010:
-			fmt.printfln("sw %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
+			out.op = .sw
 		case 0b011:
-			fmt.printfln("sd %v,%v(%v)", REGS[ins_s.rs2], get_imm(ins_s), REGS[ins_s.rs1])
-		case:
-			bad_ins(ins_s)
+			out.op = .sd
 		}
 	case 0b0000011:
+		out.rd = ins_i.rd
+		out.rs1 = ins_i.rs1
+		out.imm = get_imm(ins_i)
 		switch ins_b.funct3 {
 		case 0b011:
-			fmt.printfln("ld %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
+			out.op = .ld
 		case 0b010:
-			fmt.printfln("lw %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
+			out.op = .lw
 		case 0b100:
-			fmt.printfln("lbu %v,%v(%v)", REGS[ins_i.rd], get_imm(ins_i), REGS[ins_i.rs1])
-		case:
-			bad_ins(ins_i)
+			out.op = .lbu
 		}
 	case 0b0111011:
+		out.rd = ins_r.rd
+		out.rs1 = ins_r.rs1
+		out.rs2 = ins_r.rs2
 		if ins_r.funct3 == 0b000 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("mulw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .mulw
 		} else if ins_r.funct3 == 0b001 && ins_r.funct7 == 0b0000000 {
-			fmt.printfln("sllw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .sllw
 		} else if ins_r.funct3 == 0b100 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("divw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .divw
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000000 {
-			fmt.printfln("srlw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .srlw
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0100000 {
-			fmt.printfln("sraw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .sraw
 		} else if ins_r.funct3 == 0b101 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("divuw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .divuw
 		} else if ins_r.funct3 == 0b110 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("remw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
+			out.op = .remw
 		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
-			fmt.printfln("remuw %v,%v,%v", REGS[ins_r.rd], REGS[ins_r.rs1], REGS[ins_r.rs2])
-		} else {
-			bad_ins(ins_r)
+			out.op = .remuw
 		}
 	case 0b0011011:
+		out.rd = ins_i.rd
+		out.rs1 = ins_i.rs1
+		out.imm = get_imm(ins_i)
 		switch ins_r.funct3 {
 		case 0b000:
-			fmt.printfln("addiw %v,%v,%v", REGS[ins_i.rd], REGS[ins_i.rs1], get_imm(ins_i))
-		case:
-			bad_ins(ins_i)
+			out.op = .addiw
 		}
 	case 0b0110111:
-		fmt.printfln("lui %v,0x%x", REGS[ins_u.rd], ins_u.imm)
-	case:
-		fmt.printfln("??? \x1b[31munrecognized: %07b\x1b[0m", ins_i.opcode)
+		out.rd = ins_u.rd
+		out.imm = i32(ins_u.imm)
+		out.op = .lui
 	}
+
+	return out
 }
 
 // https://docs.riscv.org/reference/isa/v20260120/unpriv/c-st-ext.html#rvc-instr-table0
-disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
-	ins, ok2 := endian.get_u16(exe.data[off:], .Little)
-	if !ok2 do fmt.panicf("failed to read C instruction")
-
-	fmt.printf("%8x:  %04x       ", off + exe.base_address, ins)
-
+decode_c_ins :: proc(ins: u16) -> Ins {
+	out := Ins {
+		op   = .Invalid,
+		raw  = u32(ins),
+		is_c = true,
+	}
 	opcode := ins & 0b11
 	funct3 := (ins >> 13) & 0b111
 
-	if ins == 0 {
-		fmt.printfln("\x1b[31minvalid instruction\x1b[0m")
-	} else if opcode == 0b01 && funct3 == 0b011 && (ins >> 7) & 0b11111 == 2 {
+	if opcode == 0b01 && funct3 == 0b011 && (ins >> 7) & 0b11111 == 2 {
 		imm := u32((ins >> 12) & 0b1) << 9
 		imm |= u32((ins >> 3) & 0b111) << 7
 		imm |= u32((ins >> 5) & 0b1) << 6
@@ -199,62 +211,66 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 		if imm & 0b1000000000 != 0 {
 			imm |= 0b11111111111111111111110000000000
 		}
-		fmt.printfln("c.addi16sp sp,%v", i32(imm))
+		out.imm = i32(imm)
+		out.op = .c_addi16sp
 	} else if opcode == 0b10 && funct3 == 0b111 {
-		rs2 := (ins >> 2) & 0b11111
-		imm := (((ins >> 7) & 0b111) << 6) | (((ins >> 10) & 0b111) << 3)
-		fmt.printfln("c.sdsp %v,%v(sp)", REGS[rs2], imm)
+		out.rs2 = u8((ins >> 2) & 0b11111)
+		out.imm = i32((((ins >> 7) & 0b111) << 6) | (((ins >> 10) & 0b111) << 3))
+		out.op = .c_sdsp
 	} else if opcode == 0b00 && funct3 == 0b000 {
-		rd := 8 + ((ins >> 2) & 0b111)
-		imm :=
+		out.rd = u8(8 + ((ins >> 2) & 0b111))
+		out.imm = i32(
 			(((ins >> 11) & 0b11) << 4) |
 			(((ins >> 7) & 0b1111) << 6) |
 			(((ins >> 6) & 0b1) << 2) |
-			(((ins >> 5) & 0b1) << 3)
-		fmt.printfln("c.addi4spn %v,sp,%v", REGS[rd], imm)
+			(((ins >> 5) & 0b1) << 3),
+		)
+		out.op = .c_addi4spn
 	} else if opcode == 0b10 && funct3 == 0b100 {
 		bit12 := (ins >> 12) & 0b1
-		rs1 := (ins >> 7) & 0b11111
-		rs2 := (ins >> 2) & 0b11111
+		out.rs1 = u8((ins >> 7) & 0b11111)
+		out.rs2 = u8((ins >> 2) & 0b11111)
 
 		if bit12 == 0 {
-			if rs2 == 0 {
-				fmt.printfln("c.jr %v", REGS[rs1])
+			if out.rs2 == 0 {
+				out.op = .c_jr
 			} else {
-				fmt.printfln("c.mv %v,%v", REGS[rs1], REGS[rs2])
+				out.op = .c_mv
 			}
 		} else {
-			if rs1 == 0 && rs2 == 0 {
-				fmt.printfln("c.ebreak")
-			} else if rs2 == 0 {
-				fmt.printfln("c.jalr %v", REGS[rs1])
+			if out.rs1 == 0 && out.rs2 == 0 {
+				out.op = .c_ebreak
+			} else if out.rs2 == 0 {
+				out.op = .c_jalr
 			} else {
-				fmt.printfln("c.add %v,%v", REGS[rs1], REGS[rs2])
+				out.op = .c_add
 			}
 		}
 	} else if opcode == 0b10 && funct3 == 0b011 {
-		rd := (ins >> 7) & 0b11111
-		imm := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11000) | ((ins << 4) & 0b111000000)
-		fmt.printfln("c.ldsp %v,%v(sp)", REGS[rd], imm)
+		out.rd = u8((ins >> 7) & 0b11111)
+		out.imm = i32(
+			((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11000) | ((ins << 4) & 0b111000000),
+		)
+		out.op = .c_ldsp
 	} else if opcode == 0b01 && funct3 == 0b000 {
-		rd := (ins >> 7) & 0b11111
-		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
-		if rd == 0 {
-			fmt.printfln("c.nop")
+		out.rd = u8((ins >> 7) & 0b11111)
+		out.imm = i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
+		if out.rd == 0 {
+			out.op = .c_nop
 		} else {
-			fmt.printfln("c.addi %v,%v", REGS[rd], i64(imm))
+			out.op = .c_addi
 		}
 	} else if opcode == 0b01 && funct3 == 0b010 {
-		rd := (ins >> 7) & 0b11111
-		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
-		fmt.printfln("c.li %v,%v", REGS[rd], i64(imm))
+		out.rd = u8((ins >> 7) & 0b11111)
+		out.imm = i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
+		out.op = .c_li
 	} else if opcode == 0b01 && funct3 == 0b001 {
-		rd := (ins >> 7) & 0b11111
-		imm := i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
-		fmt.printfln("c.addiw %v,%v", REGS[rd], i64(imm))
+		out.rd = u8((ins >> 7) & 0b11111)
+		out.imm = i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
+		out.op = .c_addiw
 	} else if opcode == 0b01 && funct3 == 0b111 {
-		rs1 := 8 + ((ins >> 7) & 0b111)
-		imm :=
+		out.rs1 = u8(8 + ((ins >> 7) & 0b111))
+		out.imm =
 			i32(
 				((ins >> 7) & 0b11000) |
 				((ins << 1) & 0b11000000) |
@@ -262,10 +278,10 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 				((ins << 3) & 0b100000),
 			) -
 			i32((ins >> 4) & 0b100000000)
-		fmt.printfln("c.bnez %v,%v", REGS[rs1], i64(imm))
+		out.op = .c_bnez
 	} else if opcode == 0b01 && funct3 == 0b110 {
-		rs1 := 8 + ((ins >> 7) & 0b111)
-		imm :=
+		out.rs1 = u8(8 + ((ins >> 7) & 0b111))
+		out.imm =
 			i32(
 				((ins >> 7) & 0b11000) |
 				((ins << 1) & 0b11000000) |
@@ -273,9 +289,9 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 				((ins << 3) & 0b100000),
 			) -
 			i32((ins >> 4) & 0b100000000)
-		fmt.printfln("c.beqz %v,%v", REGS[rs1], i64(imm))
+		out.op = .c_beqz
 	} else if opcode == 0b01 && funct3 == 0b101 {
-		imm :=
+		out.imm =
 			i32(
 				((ins >> 7) & 0b10000) |
 				((ins >> 1) & 0b1100000000) |
@@ -286,31 +302,149 @@ disassemble_c_ins :: proc(exe: ^Executable, off: u64) {
 				((ins << 3) & 0b100000),
 			) -
 			i32((ins >> 1) & 0b100000000000)
-		fmt.printfln("c.j %v", i64(imm))
+		out.op = .c_j
 	} else if opcode == 0b10 && funct3 == 0b000 {
-		rd := (ins >> 7) & 0b11111
+		out.rd = u8((ins >> 7) & 0b11111)
 		shamt := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111)
-		fmt.printfln("c.slli %v,%v", REGS[rd], shamt)
+		out.op = .c_slli
 	} else if opcode == 0b01 && funct3 == 0b100 {
 		bits10_11 := (ins >> 10) & 0b11
 		if bits10_11 == 0b00 {
-			rd := 0b1000 + ((ins >> 7) & 0b111)
+			out.rd = u8(0b1000 + ((ins >> 7) & 0b111))
 			shamt := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111)
-			fmt.println("c.srli %v,%v", REGS[rd], shamt)
-		} else {
-			fmt.printfln(
-				"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b bits10_11: %02b\x1b[0m",
-				opcode,
-				funct3,
-				bits10_11,
-			)
+			out.op = .c_srli
 		}
-	} else {
-		fmt.printfln(
-			"??? \x1b[31munrecognized C: opcode: %02b funct3: %03b\x1b[0m",
-			opcode,
-			funct3,
-		)
+	}
+
+	return out
+}
+
+disassemble :: proc(ins: Ins, addr: u64) {
+	fmt.printf("%8x:  %08x   ", addr, ins.raw)
+
+	target := addr + u64(i64(ins.imm))
+
+	switch ins.op {
+	case .Invalid:
+		fmt.printfln("??? \x1b[31munrecognized: %v\x1b[0m", ins)
+	case .c_sdsp:
+		fmt.printfln("c.sdsp %v,%v(sp)", REGS[ins.rs2], ins.imm)
+	case .c_addi16sp:
+		fmt.printfln("c.addi16sp sp,%v", ins.imm)
+	case .c_addi4spn:
+		fmt.printfln("c.addi4spn %v,sp,%v", REGS[ins.rd], ins.imm)
+	case .c_jr:
+		fmt.printfln("c.jr %v", REGS[ins.rs1])
+	case .c_mv:
+		fmt.printfln("c.mv %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .c_ebreak:
+		fmt.printfln("c.ebreak")
+	case .c_jalr:
+		fmt.printfln("c.jalr %v", REGS[ins.rs1])
+	case .c_add:
+		fmt.printfln("c.add %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .c_ldsp:
+		fmt.printfln("c.ldsp %v,%v(sp)", REGS[ins.rd], ins.imm)
+	case .c_nop:
+		fmt.printfln("c.nop")
+	case .c_addi:
+		fmt.printfln("c.addi %v,%v", REGS[ins.rd], ins.imm)
+	case .c_li:
+		fmt.printfln("c.li %v,%v", REGS[ins.rd], ins.imm)
+	case .c_addiw:
+		fmt.printfln("c.addiw %v,%v", REGS[ins.rd], ins.imm)
+	case .c_bnez:
+		fmt.printfln("c.bnez %v,%v", REGS[ins.rs1], ins.imm)
+	case .c_beqz:
+		fmt.printfln("c.beqz %v,%v", REGS[ins.rs1], ins.imm)
+	case .c_j:
+		fmt.printfln("c.j %v", ins.imm)
+	case .c_slli:
+		fmt.printfln("c.slli %v,%v", REGS[ins.rd], ins.imm)
+	case .c_srli:
+		fmt.printfln("c.srli %v,%v", REGS[ins.rd], ins.imm)
+	case .addi:
+		fmt.printfln("addi %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .slli:
+		fmt.printfln("slli %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .sltiu:
+		fmt.printfln("sltiu %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .xori:
+		fmt.printfln("xori %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .srli:
+		fmt.printfln("srli %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .andi:
+		fmt.printfln("andi %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .auipc:
+		fmt.printfln("auipc %v,%v", REGS[ins.rd], ins.imm)
+	case .ecall:
+		fmt.printfln("ecall")
+	case .beq:
+		fmt.printfln("beq %v,%v,0x%x", REGS[ins.rs1], REGS[ins.rs2], target)
+	case .bne:
+		fmt.printfln("bne %v,%v,0x%x", REGS[ins.rs1], REGS[ins.rs2], target)
+	case .blt:
+		fmt.printfln("blt %v,%v,0x%x", REGS[ins.rs1], REGS[ins.rs2], target)
+	case .bge:
+		fmt.printfln("bge %v,%v,0x%x", REGS[ins.rs1], REGS[ins.rs2], target)
+	case .bltu:
+		fmt.printfln("bltu %v,%v,0x%x", REGS[ins.rs1], REGS[ins.rs2], target)
+	case .bgeu:
+		fmt.printfln("bgeu %v,%v,0x%x", REGS[ins.rs1], REGS[ins.rs2], target)
+	case .add:
+		fmt.printfln("add %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .mul:
+		fmt.printfln("mul %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .sub:
+		fmt.printfln("sub %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .sll:
+		fmt.printfln("sll %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .div:
+		fmt.printfln("div %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .srl:
+		fmt.printfln("srl %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .sra:
+		fmt.printfln("sra %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .divu:
+		fmt.printfln("divu %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .rem:
+		fmt.printfln("rem %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .remu:
+		fmt.printfln("remu %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .jal:
+		fmt.printfln("jal %v,0x%x", REGS[ins.rd], target)
+	case .sb:
+		fmt.printfln("sb %v,%v(%v)", REGS[ins.rs2], ins.imm, REGS[ins.rs1])
+	case .sw:
+		fmt.printfln("sw %v,%v(%v)", REGS[ins.rs2], ins.imm, REGS[ins.rs1])
+	case .sd:
+		fmt.printfln("sd %v,%v(%v)", REGS[ins.rs2], ins.imm, REGS[ins.rs1])
+	case .ld:
+		fmt.printfln("ld %v,%v(%v)", REGS[ins.rd], ins.imm, REGS[ins.rs1])
+	case .lw:
+		fmt.printfln("lw %v,%v(%v)", REGS[ins.rd], ins.imm, REGS[ins.rs1])
+	case .lbu:
+		fmt.printfln("lbu %v,%v(%v)", REGS[ins.rd], ins.imm, REGS[ins.rs1])
+	case .mulw:
+		fmt.printfln("mulw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .sllw:
+		fmt.printfln("sllw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .divw:
+		fmt.printfln("divw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .srlw:
+		fmt.printfln("srlw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .sraw:
+		fmt.printfln("sraw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .divuw:
+		fmt.printfln("divuw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .remw:
+		fmt.printfln("remw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .remuw:
+		fmt.printfln("remuw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .addiw:
+		fmt.printfln("addiw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .lui:
+		fmt.printfln("lui %v,0x%x", REGS[ins.rd], ins.imm)
 	}
 }
 
@@ -319,7 +453,19 @@ REGS := []string {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0",
                   "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2",
                   "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3",
                   "t4", "t5", "t6"}
+
+Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui }
 //odinfmt: enable
+
+Ins :: struct {
+	op:   Op,
+	is_c: bool,
+	raw:  u32,
+	rd:   u8,
+	rs1:  u8,
+	rs2:  u8,
+	imm:  i32,
+}
 
 // https://docs.riscv.org/reference/isa/v20260120/unpriv/rv64.html
 InsI :: bit_field u32 {
@@ -381,20 +527,20 @@ get_imm :: proc {
 	get_imm_s,
 }
 
-get_imm_i :: proc(ins: InsI) -> i64 {
-	return i64(u64(ins.imm) << 52) >> 52
+get_imm_i :: proc(ins: InsI) -> i32 {
+	return i32(u32(ins.imm) << 20) >> 20
 }
 
-get_imm_b :: proc(ins: InsB) -> u64 {
+get_imm_b :: proc(ins: InsB) -> i32 {
 	imm :=
 		u32(ins.imm12) << 12 | u32(ins.imm11) << 11 | u32(ins.imm10_5) << 5 | u32(ins.imm4_1) << 1
 	if imm & 0b1000000000000 != 0 {
 		imm |= 0b11111111111111111110000000000000
 	}
-	return u64(i32(imm))
+	return i32(imm)
 }
 
-get_imm_j :: proc(ins: InsJ) -> u64 {
+get_imm_j :: proc(ins: InsJ) -> i32 {
 	imm :=
 		u32(ins.imm20) << 20 |
 		u32(ins.imm19_12) << 12 |
@@ -403,61 +549,15 @@ get_imm_j :: proc(ins: InsJ) -> u64 {
 	if imm & 0b100000000000000000000 != 0 {
 		imm |= 0b11111111111000000000000000000000
 	}
-	return u64(i32(imm))
+	return i32(imm)
 }
 
-get_imm_s :: proc(ins: InsS) -> i64 {
+get_imm_s :: proc(ins: InsS) -> i32 {
 	imm := u32(ins.imm11_5) << 5 | u32(ins.imm4_0)
 	if imm & 0b100000000000 != 0 {
 		imm |= 0b11111111111111111111000000000000
 	}
-	return i64(i32(imm))
-}
-
-bad_ins :: proc {
-	bad_ins_i,
-	bad_ins_u,
-	bad_ins_b,
-	bad_ins_r,
-	bad_ins_s,
-}
-
-bad_ins_i :: proc(ins: InsI) {
-	fmt.printfln(
-		"??? \x1b[31munrecognized I-type: opcode: %07b funct3: %03b imm: %012b\x1b[0m",
-		ins.opcode,
-		ins.funct3,
-		ins.imm,
-	)
-}
-
-bad_ins_u :: proc(ins: InsU) {
-	fmt.printfln("??? \x1b[31munrecognized U-type: opcode: %07b\x1b[0m", ins.opcode)
-}
-
-bad_ins_b :: proc(ins: InsB) {
-	fmt.printfln(
-		"??? \x1b[31munrecognized B-type: opcode: %07b funct3: %03b\x1b[0m",
-		ins.opcode,
-		ins.funct3,
-	)
-}
-
-bad_ins_r :: proc(ins: InsR) {
-	fmt.printfln(
-		"??? \x1b[31munrecognized R-type: opcode: %07b funct3: %03b funct7: %07b\x1b[0m",
-		ins.opcode,
-		ins.funct3,
-		ins.funct7,
-	)
-}
-
-bad_ins_s :: proc(ins: InsS) {
-	fmt.printfln(
-		"??? \x1b[31munrecognized S-type: opcode: %07b funct3: %03b\x1b[0m",
-		ins.opcode,
-		ins.funct3,
-	)
+	return i32(imm)
 }
 
 Executable :: struct {
