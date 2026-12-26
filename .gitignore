@@ -4,3 +4,6 @@
 /mos6502
 /riscv
 /toolchain
+/perf.data*
+/FlameGraph
+/*.svg

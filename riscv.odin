@@ -1,3 +1,4 @@
+// TODO: https://github.com/riscv-software-src/riscv-tests
 package main
 
 import "core:encoding/endian"
@@ -79,22 +80,55 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 		ins, offset := decode(c.memory[c.pc:])
 
 		#partial switch ins.op {
+		case .add, .c_add:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + c.reg.nth[ins.rs2]
+		case .addi, .c_addi:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + u64(i64(ins.imm))
 		case .auipc:
 			c.reg.nth[ins.rd] = c.pc + u64(i64(ins.imm))
-		case .c_addi, .addi:
-			c.reg.nth[ins.rd] += u64(i64(ins.imm))
+		case .addiw:
+			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] + u64(i64(ins.imm))))
+		case .bgeu:
+			if c.reg.nth[ins.rs1] >= c.reg.nth[ins.rs2] {
+				c.pc += u64(i64(ins.imm))
+				continue
+			}
+		case .bge:
+			if i64(c.reg.nth[ins.rs1]) >= i64(c.reg.nth[ins.rs2]) {
+				c.pc += u64(i64(ins.imm))
+				continue
+			}
+		case .c_addiw:
+			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rd] + u64(i64(ins.imm))))
 		case .c_addi16sp:
 			c.reg.named.sp += u64(i64(ins.imm))
 		case .c_addi4spn:
 			c.reg.nth[ins.rd] = c.reg.named.sp + u64(i64(ins.imm))
+		case .c_addw:
+			c.reg.nth[ins.rd] = u64(i64(u32(c.reg.nth[ins.rd] + c.reg.nth[ins.rs2])))
+		case .c_and:
+			c.reg.nth[ins.rd] &= c.reg.nth[ins.rs2]
+		case .c_andi:
+			c.reg.nth[ins.rd] &= u64(i64(ins.imm))
+		case .c_beqz:
+			if c.reg.nth[ins.rs1] == 0 {
+				c.pc += u64(i64(ins.imm))
+				continue
+			}
+		case .c_j:
+			c.pc += u64(i64(ins.imm))
+			continue
 		case .c_jr:
 			c.pc = c.reg.nth[ins.rs1] &~ 1
+			continue
 		case .c_ldsp:
 			c.reg.nth[ins.rd], _ = endian.get_u64(
 				c.memory[c.reg.named.sp + u64(i64(ins.imm)):],
 				.Little,
 			)
 		case .c_li:
+			c.reg.nth[ins.rd] = u64(i64(ins.imm))
+		case .c_lui:
 			c.reg.nth[ins.rd] = u64(i64(ins.imm))
 		case .c_mv:
 			c.reg.nth[ins.rd] = c.reg.nth[ins.rs2]
@@ -104,6 +138,12 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 				.Little,
 				c.reg.nth[ins.rs2],
 			)
+		case .c_srli:
+			c.reg.nth[ins.rd] >>= u64(ins.imm)
+		case .c_subw:
+			c.reg.nth[ins.rd] = u64(i64(u32(c.reg.nth[ins.rd] - c.reg.nth[ins.rs2])))
+		case .c_xor:
+			c.reg.nth[ins.rs1] ~= c.reg.nth[ins.rs2]
 		case .ecall:
 			// https://syscall.sh/riscv64/
 
@@ -114,7 +154,8 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 					fmt.panicf("unhandled write to fd: %v", c.reg.named.a0)
 				}
 				fmt.print(string(c.memory[c.reg.named.a1:c.reg.named.a1 + c.reg.named.a2]))
-			case 94:
+			case 93, 94:
+				// exit(error_code)
 				// exit_group(error_code)
 				fmt.eprintfln("Program exited with code %v.", c.reg.named.a0)
 				return
@@ -125,18 +166,51 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 			c.reg.nth[ins.rd] = c.pc + 4
 			c.pc += u64(i64(ins.imm))
 			continue
+		case .lbu:
+			c.reg.nth[ins.rd] = u64(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm))])
 		case .ld:
-			c.reg.nth[ins.rd], _ = endian.get_u64(
-				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
-				.Little,
-			)
+			v, _ := endian.get_u64(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):], .Little)
+			c.reg.nth[ins.rd] = v
+		case .lw, .c_lw:
+			v, _ := endian.get_u32(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):], .Little)
+			c.reg.nth[ins.rd] = u64(i64(v))
+		case .lui:
+			c.reg.nth[ins.rd] = u64(i64(ins.imm))
+		case .sb:
+			c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm))] = u8(c.reg.nth[ins.rs2])
 		case .sd:
 			endian.put_u64(
 				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
 				.Little,
 				c.reg.nth[ins.rs2],
 			)
+		case .slli, .c_slli:
+			c.reg.nth[ins.rd] <<= u64(ins.imm)
+		case .slliw:
+			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] << u32(ins.imm)))
+		case .srliw:
+			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] >> u32(ins.imm)))
+		case .srlw:
+			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] >> u64(c.reg.nth[ins.rs2] & 0x1f)))
+		case .sw, .c_sw:
+			endian.put_u32(
+				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
+				.Little,
+				u32(c.reg.nth[ins.rs2]),
+			)
 		case:
+			if ins.op == .Invalid {
+				if ins.raw & 0b11 != 0b11 {
+					fmt.eprintfln(
+						"opcode: %02b funct3: %03b",
+						ins.raw & 0b11,
+						(ins.raw >> 13) & 0b111,
+					)
+				} else {
+					opcode := ins.raw & 0b1111111
+					fmt.eprintfln("opcode: %07b", opcode)
+				}
+			}
 			fmt.panicf("unhandled instruction: %v", ins)
 		}
 
@@ -304,13 +378,22 @@ decode_ins :: proc(ins: u32) -> Ins {
 		out.rd = ins_i.rd
 		out.rs1 = ins_i.rs1
 		out.imm = get_imm(ins_i)
+		shamt := i32((ins >> 20) & 0b11111)
 		switch ins_r.funct3 {
 		case 0b000:
 			out.op = .addiw
+		case 0b001:
+			out.op = .slliw
+			out.imm = shamt
+		case 0b101:
+			out.op = .srliw
+			out.imm = shamt
+		case:
+			fmt.panicf("funct3=%03b", ins_r.funct3)
 		}
 	case 0b0110111:
 		out.rd = ins_u.rd
-		out.imm = i32(ins_u.imm)
+		out.imm = i32(ins_u.imm << 12)
 		out.op = .lui
 	}
 
@@ -329,17 +412,29 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 
 	if ins == 0 {
 		// invalid
-	} else if opcode == 0b01 && funct3 == 0b011 && (ins >> 7) & 0b11111 == 2 {
-		imm := u32((ins >> 12) & 0b1) << 9
-		imm |= u32((ins >> 3) & 0b111) << 7
-		imm |= u32((ins >> 5) & 0b1) << 6
-		imm |= u32((ins >> 2) & 0b1) << 5
-		imm |= u32((ins >> 6) & 0b1) << 4
-		if imm & 0b1000000000 != 0 {
-			imm |= 0b11111111111111111111110000000000
+	} else if opcode == 0b01 && funct3 == 0b011 {
+		rd := u8((ins >> 7) & 0b11111)
+		if rd == 2 {
+			imm := u32((ins >> 12) & 0b1) << 9
+			imm |= u32((ins >> 3) & 0b111) << 7
+			imm |= u32((ins >> 5) & 0b1) << 6
+			imm |= u32((ins >> 2) & 0b1) << 5
+			imm |= u32((ins >> 6) & 0b1) << 4
+			if imm & 0b1000000000 != 0 {
+				imm |= 0b11111111111111111111110000000000
+			}
+			out.imm = i32(imm)
+			out.op = .c_addi16sp
+		} else {
+			imm := u32((ins >> 12) & 0b1) << 17
+			imm |= u32((ins >> 2) & 0b11111) << 12
+			if imm & 0b100000000000000000 != 0 {
+				imm |= 0b11111111111111100000000000000000
+			}
+			out.rd = rd
+			out.imm = i32(imm)
+			out.op = .c_lui
 		}
-		out.imm = i32(imm)
-		out.op = .c_addi16sp
 	} else if opcode == 0b10 && funct3 == 0b111 {
 		out.rs2 = u8((ins >> 2) & 0b11111)
 		out.imm = i32((((ins >> 7) & 0b111) << 6) | (((ins >> 10) & 0b111) << 3))
@@ -382,6 +477,7 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 		out.op = .c_ldsp
 	} else if opcode == 0b01 && funct3 == 0b000 {
 		out.rd = u8((ins >> 7) & 0b11111)
+		out.rs1 = out.rd
 		out.imm = i32((ins >> 2) & 0b11111) - i32((ins >> 7) & 0b100000)
 		if out.rd == 0 {
 			out.op = .c_nop
@@ -433,15 +529,62 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 		out.op = .c_j
 	} else if opcode == 0b10 && funct3 == 0b000 {
 		out.rd = u8((ins >> 7) & 0b11111)
-		shamt := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111)
+		out.imm = i32(((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111))
 		out.op = .c_slli
 	} else if opcode == 0b01 && funct3 == 0b100 {
 		bits10_11 := (ins >> 10) & 0b11
 		if bits10_11 == 0b00 {
 			out.rd = u8(0b1000 + ((ins >> 7) & 0b111))
-			shamt := ((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111)
+			out.imm = i32(((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111))
 			out.op = .c_srli
+		} else if bits10_11 == 0b11 {
+			bits6_5 := (ins >> 5) & 0b11
+			bit12 := (ins >> 12) & 0b1
+			out.rs1 = u8(0b1000 + ((ins >> 7) & 0b111))
+			out.rd = out.rs1
+			out.rs2 = u8(0b1000 + ((ins >> 2) & 0b111))
+			if bits6_5 == 0b01 && bit12 == 0b0 {
+				out.op = .c_xor
+			} else if bits6_5 == 0b11 && bit12 == 0b0 {
+				out.op = .c_and
+			} else if bits6_5 == 0b01 && bit12 == 0b1 {
+				out.op = .c_addw
+			} else if bits6_5 == 0b00 && bit12 == 0b1 {
+				out.op = .c_subw
+			} else {
+				fmt.panicf("%02b %b", bits6_5, bit12)
+			}
+		} else if bits10_11 == 0b10 {
+			imm := (u32(ins >> 12) & 0b1) << 5
+			imm |= u32((ins >> 2) & 0b11111)
+			if imm & 0b100000 != 0 {
+				imm |= 0b11111111111111111111111111000000
+			}
+			out.rd = u8(8 + (ins >> 7) & 0b111)
+			out.rs1 = out.rd
+			out.imm = i32(imm)
+			out.op = .c_andi
+		} else {
+			fmt.panicf("%02b", bits10_11)
 		}
+	} else if opcode == 0b00 && funct3 == 0b010 {
+		out.imm = i32(
+			(u32((ins >> 5) & 0b1) << 6) |
+			(u32((ins >> 10) & 0b111) << 3) |
+			(u32((ins >> 6) & 0b1) << 2),
+		)
+		out.rs1 = u8(8 + (ins >> 7) & 0b111)
+		out.rd = u8(8 + (ins >> 2) & 0b111)
+		out.op = .c_lw
+	} else if opcode == 0b00 && funct3 == 0b110 {
+		out.imm = i32(
+			(u32((ins >> 5) & 0b1) << 6) |
+			(u32((ins >> 10) & 0b111) << 3) |
+			(u32((ins >> 6) & 0b1) << 2),
+		)
+		out.rs1 = u8(8 + (ins >> 7) & 0b111)
+		out.rd = u8(8 + (ins >> 2) & 0b111)
+		out.op = .c_sw
 	}
 
 	return out
@@ -578,6 +721,26 @@ disassemble :: proc(ins: Ins, addr: u64) {
 		fmt.printfln("addiw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
 	case .lui:
 		fmt.printfln("lui %v,0x%x", REGS[ins.rd], ins.imm)
+	case .slliw:
+		fmt.printfln("slliw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .c_xor:
+		fmt.printfln("c.xor %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .srliw:
+		fmt.printfln("srliw %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], ins.imm)
+	case .c_lui:
+		fmt.printfln("c.lui %v,0x%x", REGS[ins.rd], ins.imm)
+	case .c_and:
+		fmt.printfln("c.xor %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .c_lw:
+		fmt.printfln("c.lw %v,%v(%v)", REGS[ins.rd], ins.imm, REGS[ins.rs1])
+	case .c_addw:
+		fmt.printfln("c.addw %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .c_sw:
+		fmt.printfln("c.sw %v,%v(%v)", REGS[ins.rs2], ins.imm, REGS[ins.rs1])
+	case .c_andi:
+		fmt.printfln("c.andi %v,%v", REGS[ins.rd], ins.imm)
+	case .c_subw:
+		fmt.printfln("c.subw %v,%v", REGS[ins.rs1], REGS[ins.rs2])
 	}
 }
 
@@ -587,7 +750,7 @@ REGS := []string {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0",
                   "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3",
                   "t4", "t5", "t6"}
 
-Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui }
+Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui, slliw, c_xor, srliw, c_lui, c_and, c_lw, c_addw, c_sw, c_andi, c_subw }
 //odinfmt: enable
 
 Ins :: struct {
