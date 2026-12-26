@@ -15,20 +15,18 @@ main :: proc() {
 		fmt.panicf("failed to initialize libelf")
 	}
 
-	exe: Executable
-	if !load_executable(os.args[2], &exe) {
+	cpu := new_cpu()
+
+	exe: ExeInfo
+	if !load_executable(os.args[2], &exe, cpu.memory) {
 		fmt.panicf("failed to load executable")
 	}
 
-	cpu := new_cpu()
-
 	if os.args[1] == "dis" {
-		copy(cpu.memory[exe.base_address:], exe.data)
-
 		pos := exe.code_start
 		for pos < exe.code_start + exe.code_size {
-			ins := decode(&cpu, pos + exe.base_address)
-			disassemble(ins^, pos + exe.base_address)
+			ins := decode(&cpu, pos)
+			disassemble(ins^, pos)
 			pos += u64(ins.size)
 		}
 		return
@@ -73,12 +71,35 @@ new_cpu :: proc() -> CPU {
 	return CPU{memory = make([]byte, MEMORY_SIZE), cache = make([]Ins, MEMORY_SIZE)}
 }
 
-// https://instructionsets.com/risc-v/
-cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
-	copy(c.memory[exe.base_address:], exe.data)
+push_to_stack :: proc(c: ^CPU, value: u64) {
+	c.reg.named.sp -= 8
+	endian.put_u64(c.memory[c.reg.named.sp:], .Little, value)
+}
 
-	c.pc = exe.base_address + exe.entrypoint
-	c.reg.named.sp = MEMORY_SIZE
+// https://instructionsets.com/risc-v/
+cpu_execute :: proc(c: ^CPU, exe: ^ExeInfo) {
+	c.pc = exe.entrypoint
+
+	c.reg.named.sp = MEMORY_SIZE - 64
+	c.memory[MEMORY_SIZE - 64] = 'A'
+
+	push_to_stack(c, 0)
+	push_to_stack(c, 0) // AT_NULL
+	push_to_stack(c, MEMORY_SIZE - 48)
+	push_to_stack(c, 25) // AT_RANDOM
+	push_to_stack(c, u64(exe.e_phnum))
+	push_to_stack(c, 5) // AT_PHNUM
+	push_to_stack(c, u64(exe.e_phentsize))
+	push_to_stack(c, 4) // AT_PHENT
+	push_to_stack(c, exe.base_address + exe.e_phoff)
+	push_to_stack(c, 3) // AT_PHDR
+	push_to_stack(c, 4096)
+	push_to_stack(c, 6) // AT_PAGESZ
+
+	push_to_stack(c, 0) // end envp
+	push_to_stack(c, 0) // end argv
+	push_to_stack(c, MEMORY_SIZE - 64) // argv
+	push_to_stack(c, 1) // argc
 
 	for {
 		c.reg.named.zero = 0
@@ -92,67 +113,103 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 		case .add, .c_add:
 			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + c.reg.nth[ins.rs2]
 		case .addi, .c_addi:
-			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + sext(ins.imm)
 		case .andi:
-			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] & u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] & sext(ins.imm)
 		case .auipc:
-			c.reg.nth[ins.rd] = c.pc + u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = c.pc + sext(ins.imm)
 		case .addiw:
-			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] + u64(i64(ins.imm))))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rs1] + sext(ins.imm)))
+		case .and:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] & c.reg.nth[ins.rs2]
+		case .beq:
+			if c.reg.nth[ins.rs1] == c.reg.nth[ins.rs2] {
+				c.pc += sext(ins.imm)
+				continue
+			}
 		case .bgeu:
 			if c.reg.nth[ins.rs1] >= c.reg.nth[ins.rs2] {
-				c.pc += u64(i64(ins.imm))
+				c.pc += sext(ins.imm)
 				continue
 			}
 		case .bge:
 			if i64(c.reg.nth[ins.rs1]) >= i64(c.reg.nth[ins.rs2]) {
-				c.pc += u64(i64(ins.imm))
+				c.pc += sext(ins.imm)
+				continue
+			}
+		case .bne:
+			if c.reg.nth[ins.rs1] != c.reg.nth[ins.rs2] {
+				c.pc += sext(ins.imm)
+				continue
+			}
+		case .blt:
+			if i64(c.reg.nth[ins.rs1]) < i64(c.reg.nth[ins.rs2]) {
+				c.pc += sext(ins.imm)
+				continue
+			}
+		case .bltu:
+			if c.reg.nth[ins.rs1] < c.reg.nth[ins.rs2] {
+				c.pc += sext(ins.imm)
 				continue
 			}
 		case .c_addiw:
-			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rd] + u64(i64(ins.imm))))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rd] + sext(ins.imm)))
 		case .c_addi16sp:
-			c.reg.named.sp += u64(i64(ins.imm))
+			c.reg.named.sp += sext(ins.imm)
 		case .c_addi4spn:
-			c.reg.nth[ins.rd] = c.reg.named.sp + u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = c.reg.named.sp + sext(ins.imm)
 		case .c_addw:
-			c.reg.nth[ins.rd] = u64(i64(u32(c.reg.nth[ins.rd] + c.reg.nth[ins.rs2])))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rd] + c.reg.nth[ins.rs2]))
 		case .c_and:
 			c.reg.nth[ins.rd] &= c.reg.nth[ins.rs2]
 		case .c_andi:
-			c.reg.nth[ins.rd] &= u64(i64(ins.imm))
+			c.reg.nth[ins.rd] &= sext(ins.imm)
 		case .c_beqz:
 			if c.reg.nth[ins.rs1] == 0 {
-				c.pc += u64(i64(ins.imm))
+				c.pc += sext(ins.imm)
+				continue
+			}
+		case .c_bnez:
+			if c.reg.nth[ins.rs1] != 0 {
+				c.pc += sext(ins.imm)
 				continue
 			}
 		case .c_j:
-			c.pc += u64(i64(ins.imm))
+			c.pc += sext(ins.imm)
+			continue
+		case .c_jalr:
+			t := c.pc + 2
+			c.pc = c.reg.nth[ins.rs1] &~ 1
+			c.reg.named.ra = t
 			continue
 		case .c_jr:
 			c.pc = c.reg.nth[ins.rs1] &~ 1
 			continue
 		case .c_ldsp:
 			c.reg.nth[ins.rd], _ = endian.get_u64(
-				c.memory[c.reg.named.sp + u64(i64(ins.imm)):],
+				c.memory[c.reg.named.sp + sext(ins.imm):],
 				.Little,
 			)
 		case .c_li:
-			c.reg.nth[ins.rd] = u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = sext(ins.imm)
 		case .c_lui:
-			c.reg.nth[ins.rd] = u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = sext(ins.imm)
 		case .c_mv:
 			c.reg.nth[ins.rd] = c.reg.nth[ins.rs2]
 		case .c_sdsp:
 			endian.put_u64(
-				c.memory[c.reg.named.sp + u64(i64(ins.imm)):],
+				c.memory[c.reg.named.sp + sext(ins.imm):],
 				.Little,
 				c.reg.nth[ins.rs2],
 			)
+		case .c_srai:
+			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rd]) >> u64(ins.imm))
 		case .c_srli:
 			c.reg.nth[ins.rd] >>= u64(ins.imm)
+		case .c_sub:
+			c.reg.nth[ins.rd] -= c.reg.nth[ins.rs2]
 		case .c_subw:
-			c.reg.nth[ins.rd] = u64(i64(u32(c.reg.nth[ins.rd] - c.reg.nth[ins.rs2])))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rd] - c.reg.nth[ins.rs2]))
 		case .c_xor:
 			c.reg.nth[ins.rs1] ~= c.reg.nth[ins.rs2]
 		case .ecall:
@@ -170,45 +227,64 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 				// exit_group(error_code)
 				fmt.eprintfln("Program exited with code %v.", c.reg.named.a0)
 				return
+			case 96:
+				// set_tid_address(tidptr)
+				c.reg.named.a0 = 1
+			case 98:
+				// futex(uaddr, op, val, utime, uaddr2, val3)
+				c.reg.named.a0 = 0
 			case:
 				fmt.panicf("unhandled ecall: %v", c.reg.nth[17])
 			}
 		case .jal:
 			c.reg.nth[ins.rd] = c.pc + 4
-			c.pc += u64(i64(ins.imm))
+			c.pc += sext(ins.imm)
 			continue
 		case .lbu:
-			c.reg.nth[ins.rd] = u64(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm))])
+			c.reg.nth[ins.rd] = u64(c.memory[c.reg.nth[ins.rs1] + sext(ins.imm)])
 		case .ld, .c_ld:
-			v, _ := endian.get_u64(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):], .Little)
+			v, _ := endian.get_u64(c.memory[c.reg.nth[ins.rs1] + sext(ins.imm):], .Little)
 			c.reg.nth[ins.rd] = v
-		case .lw, .c_lw:
-			v, _ := endian.get_u32(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):], .Little)
-			c.reg.nth[ins.rd] = u64(i64(v))
+		case .lr_w:
+			v, _ := endian.get_u32(c.memory[c.reg.nth[ins.rs1]:], .Little)
+			c.reg.nth[ins.rd] = sext(i32(v))
 		case .lui:
-			c.reg.nth[ins.rd] = u64(i64(ins.imm))
+			c.reg.nth[ins.rd] = sext(i32(ins.imm))
+		case .lw, .c_lw:
+			v, _ := endian.get_u32(c.memory[c.reg.nth[ins.rs1] + sext(ins.imm):], .Little)
+			c.reg.nth[ins.rd] = sext(i32(v))
+		case .mul:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] * c.reg.nth[ins.rs2]
+		case .or:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] | c.reg.nth[ins.rs2]
 		case .sb:
-			c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm))] = u8(c.reg.nth[ins.rs2])
-		case .sd:
+			c.memory[c.reg.nth[ins.rs1] + sext(ins.imm)] = u8(c.reg.nth[ins.rs2])
+		case .sd, .c_sd:
 			endian.put_u64(
-				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
+				c.memory[c.reg.nth[ins.rs1] + sext(ins.imm):],
 				.Little,
 				c.reg.nth[ins.rs2],
 			)
 		case .slli, .c_slli:
 			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] << u64(ins.imm)
 		case .slliw:
-			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] << u32(ins.imm)))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rs1] << u32(ins.imm)))
+		case .srli:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] >> u32(ins.imm)
 		case .srliw:
-			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] >> u32(ins.imm)))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rs1] >> u32(ins.imm)))
 		case .srlw:
-			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] >> u64(c.reg.nth[ins.rs2] & 0x1f)))
+			c.reg.nth[ins.rd] = sext(i32(c.reg.nth[ins.rs1] >> u64(c.reg.nth[ins.rs2] & 0x1f)))
+		case .sub:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] - c.reg.nth[ins.rs2]
 		case .sw, .c_sw:
 			endian.put_u32(
-				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
+				c.memory[c.reg.nth[ins.rs1] + sext(ins.imm):],
 				.Little,
 				u32(c.reg.nth[ins.rs2]),
 			)
+		case .xori:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] ~ sext(ins.imm)
 		case:
 			if ins.op == .Invalid {
 				if ins.raw & 0b11 != 0b11 {
@@ -342,6 +418,12 @@ decode_ins :: proc(ins: u32) -> Ins {
 			out.op = .rem
 		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000001 {
 			out.op = .remu
+		} else if ins_r.funct3 == 0b111 && ins_r.funct7 == 0b0000000 {
+			out.op = .and
+		} else if ins_r.funct3 == 0b110 && ins_r.funct7 == 0b0000000 {
+			out.op = .or
+		} else {
+			fmt.panicf("%03b %07b", ins_r.funct3, ins_r.funct7)
 		}
 	case 0b1101111:
 		out.rd = ins_j.rd
@@ -407,12 +489,21 @@ decode_ins :: proc(ins: u32) -> Ins {
 			out.op = .srliw
 			out.imm = shamt
 		case:
-			fmt.panicf("funct3=%03b", ins_r.funct3)
+			fmt.panicf("funct3: %03b", ins_r.funct3)
 		}
 	case 0b0110111:
 		out.rd = ins_u.rd
 		out.imm = i32(ins_u.imm << 12)
 		out.op = .lui
+	case 0b0101111:
+		funct5 := (ins >> 27) & 0b11111
+		if ins_r.funct3 == 0b010 && funct5 == 0b00010 {
+			out.rd = u8((ins >> 7) & 0b11111)
+			out.rs1 = u8((ins >> 15) & 0b11111)
+			out.op = .lr_w
+		} else {
+			fmt.panicf("funct3: %03b funct5: %05b", ins_r.funct3, funct5)
+		}
 	}
 
 	return out
@@ -434,7 +525,7 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 		rd := u8((ins >> 7) & 0b11111)
 		if rd == 2 {
 			imm := u32((ins >> 12) & 0b1) << 9
-			imm |= u32((ins >> 3) & 0b111) << 7
+			imm |= u32((ins >> 3) & 0b11) << 7
 			imm |= u32((ins >> 5) & 0b1) << 6
 			imm |= u32((ins >> 2) & 0b1) << 5
 			imm |= u32((ins >> 6) & 0b1) << 4
@@ -570,8 +661,8 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 				out.op = .c_addw
 			} else if bits6_5 == 0b00 && bit12 == 0b1 {
 				out.op = .c_subw
-			} else {
-				fmt.panicf("%02b %b", bits6_5, bit12)
+			} else if bits6_5 == 0b00 && bit12 == 0b0 {
+				out.op = .c_sub
 			}
 		} else if bits10_11 == 0b10 {
 			imm := (u32(ins >> 12) & 0b1) << 5
@@ -583,6 +674,10 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 			out.rs1 = out.rd
 			out.imm = i32(imm)
 			out.op = .c_andi
+		} else if bits10_11 == 0b01 {
+			out.rd = u8(0b1000 + ((ins >> 7) & 0b111))
+			out.imm = i32(((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111))
+			out.op = .c_srai
 		} else {
 			fmt.panicf("%02b", bits10_11)
 		}
@@ -610,6 +705,12 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 		out.rs1 = u8(8 + (ins >> 7) & 0b111)
 		out.rd = u8(8 + (ins >> 2) & 0b111)
 		out.op = .c_ld
+	} else if opcode == 0b00 && funct3 == 0b111 {
+		out.imm = i32((u32((ins >> 5) & 0b11) << 6) | (u32((ins >> 10) & 0b111) << 3))
+		out.rs1 = u8(8 + (ins >> 7) & 0b111)
+		out.rs2 = u8(8 + (ins >> 2) & 0b111)
+		out.rd = out.rs2
+		out.op = .c_sd
 	}
 
 	return out
@@ -623,7 +724,7 @@ disassemble :: proc(ins: Ins, addr: u64) {
 		fmt.printf("%08x   ", ins.raw)
 	}
 
-	target := addr + u64(i64(ins.imm))
+	target := addr + sext(ins.imm)
 
 	switch ins.op {
 	case .Invalid:
@@ -768,6 +869,18 @@ disassemble :: proc(ins: Ins, addr: u64) {
 		fmt.printfln("c.subw %v,%v", REGS[ins.rs1], REGS[ins.rs2])
 	case .c_ld:
 		fmt.printfln("c.ld %v,%v(%v)", REGS[ins.rd], ins.imm, REGS[ins.rs1])
+	case .and:
+		fmt.printfln("and %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .c_sub:
+		fmt.printfln("c.sub %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .or:
+		fmt.printfln("or %v,%v,%v", REGS[ins.rd], REGS[ins.rs1], REGS[ins.rs2])
+	case .c_sd:
+		fmt.printfln("sd %v,%v(%v)", REGS[ins.rs2], ins.imm, REGS[ins.rs1])
+	case .c_srai:
+		fmt.printfln("c.srai %v,%v", REGS[ins.rd], ins.imm)
+	case .lr_w:
+		fmt.printfln("lr.w %v,(%v)", REGS[ins.rd], REGS[ins.rs1])
 	}
 }
 
@@ -777,7 +890,7 @@ REGS := []string {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0",
                   "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3",
                   "t4", "t5", "t6"}
 
-Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui, slliw, c_xor, srliw, c_lui, c_and, c_lw, c_addw, c_sw, c_andi, c_subw, c_ld }
+Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui, slliw, c_xor, srliw, c_lui, c_and, c_lw, c_addw, c_sw, c_andi, c_subw, c_ld, and, c_sub, or, c_sd, c_srai, lr_w }
 //odinfmt: enable
 
 Ins :: struct {
@@ -883,25 +996,30 @@ get_imm_s :: proc(ins: InsS) -> i32 {
 	return i32(imm)
 }
 
-Executable :: struct {
+sext :: proc(x: i32) -> u64 {
+	return u64(i64(x))
+}
+
+ExeInfo :: struct {
 	entrypoint:   u64,
 	base_address: u64,
 	code_start:   u64,
 	code_size:    u64,
-	data:         []byte,
+	e_phnum:      u16,
+	e_phentsize:  u16,
+	e_phoff:      u64,
 }
 
-load_executable :: proc(path: string, exe: ^Executable) -> (ok: bool) {
-	err: os.Error
-	exe.data, err = os.read_entire_file(path, context.allocator)
+load_executable :: proc(path: string, exe: ^ExeInfo, memory: []byte) -> (ok: bool) {
+	data, err := os.read_entire_file(path, context.allocator)
 	if err != nil {
 		fmt.eprintfln("failed to read %v: %v", path, err)
 		return false
 	}
 
-	defer if !ok do delete(exe.data)
+	defer delete(data)
 
-	elf := elf_memory(raw_data(exe.data), u64(len(exe.data)))
+	elf := elf_memory(raw_data(data), u64(len(data)))
 	if elf == nil {
 		fmt.eprintfln("elf_begin failed")
 		return false
@@ -919,6 +1037,9 @@ load_executable :: proc(path: string, exe: ^Executable) -> (ok: bool) {
 		return false
 	}
 	exe.entrypoint = eh.e_entry
+	exe.e_phnum = eh.e_phnum
+	exe.e_phentsize = eh.e_phentsize
+	exe.e_phoff = eh.e_phoff
 
 	n: u64
 	ph: GElf_Phdr
@@ -927,6 +1048,15 @@ load_executable :: proc(path: string, exe: ^Executable) -> (ok: bool) {
 		if gelf_getphdr(elf, i, &ph) != nil && ph.p_type == PT_LOAD && ph.p_flags & PF_X != 0 {
 			exe.base_address = ph.p_vaddr - ph.p_offset
 			break
+		}
+	}
+
+	for i in 0 ..< i32(n) {
+		if gelf_getphdr(elf, i, &ph) != nil && ph.p_type == PT_LOAD {
+			copy(
+				memory[ph.p_vaddr:ph.p_vaddr + ph.p_filesz],
+				data[ph.p_offset:ph.p_offset + ph.p_filesz],
+			)
 		}
 	}
 
