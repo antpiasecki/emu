@@ -5,8 +5,8 @@ import "core:fmt"
 import "core:os"
 
 main :: proc() {
-	if len(os.args) < 2 {
-		fmt.eprintfln("Usage: riscv <program>")
+	if len(os.args) < 3 || os.args[1] != "dis" && os.args[1] != "run" {
+		fmt.eprintfln("Usage: riscv <dis|run> <program>")
 		os.exit(1)
 	}
 
@@ -15,16 +15,141 @@ main :: proc() {
 	}
 
 	exe: Executable
-	if !load_executable(os.args[1], &exe) {
+	if !load_executable(os.args[2], &exe) {
 		fmt.panicf("failed to load executable")
 	}
 
-	pos := exe.code_start
-	for pos < exe.code_start + exe.code_size {
-		ins, offset := decode(exe.data[pos:])
-		disassemble(ins, pos + exe.base_address)
-		pos += offset
+	if os.args[1] == "dis" {
+		pos := exe.code_start
+		for pos < exe.code_start + exe.code_size {
+			ins, offset := decode(exe.data[pos:])
+			disassemble(ins, pos + exe.base_address)
+			pos += offset
+		}
+		return
 	}
+
+	cpu := new_cpu()
+	cpu_execute(&cpu, &exe)
+}
+
+MEMORY_SIZE :: 1 << 20
+
+CPU :: struct {
+	memory: []byte,
+	pc:     u64,
+	reg:    struct #raw_union {
+		nth:   [32]u64,
+		named: struct {
+			zero: u64,
+			ra:   u64,
+			sp:   u64,
+			gp:   u64,
+			tp:   u64,
+			t0:   u64,
+			t1:   u64,
+			t2:   u64,
+			s0:   u64,
+			s1:   u64,
+			a0:   u64,
+			a1:   u64,
+			a2:   u64,
+			a3:   u64,
+			a4:   u64,
+			a5:   u64,
+			a6:   u64,
+			a7:   u64,
+		},
+	},
+}
+
+new_cpu :: proc() -> CPU {
+	return CPU{memory = make([]byte, MEMORY_SIZE)}
+}
+
+// https://instructionsets.com/risc-v/
+cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
+	copy(c.memory[exe.base_address:], exe.data)
+
+	c.pc = exe.base_address + exe.entrypoint
+	c.reg.named.sp = MEMORY_SIZE
+
+	for {
+		c.reg.named.zero = 0
+		ins, offset := decode(c.memory[c.pc:])
+
+		#partial switch ins.op {
+		case .auipc:
+			c.reg.nth[ins.rd] = c.pc + u64(i64(ins.imm))
+		case .c_addi, .addi:
+			c.reg.nth[ins.rd] += u64(i64(ins.imm))
+		case .c_addi16sp:
+			c.reg.named.sp += u64(i64(ins.imm))
+		case .c_addi4spn:
+			c.reg.nth[ins.rd] = c.reg.named.sp + u64(i64(ins.imm))
+		case .c_jr:
+			c.pc = c.reg.nth[ins.rs1] &~ 1
+		case .c_ldsp:
+			c.reg.nth[ins.rd], _ = endian.get_u64(
+				c.memory[c.reg.named.sp + u64(i64(ins.imm)):],
+				.Little,
+			)
+		case .c_li:
+			c.reg.nth[ins.rd] = u64(i64(ins.imm))
+		case .c_mv:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs2]
+		case .c_sdsp:
+			endian.put_u64(
+				c.memory[c.reg.named.sp + u64(i64(ins.imm)):],
+				.Little,
+				c.reg.nth[ins.rs2],
+			)
+		case .ecall:
+			// https://syscall.sh/riscv64/
+
+			switch c.reg.named.a7 {
+			case 64:
+				// write(fd, buf, count)
+				if c.reg.named.a0 != 1 {
+					fmt.panicf("unhandled write to fd: %v", c.reg.named.a0)
+				}
+				fmt.print(string(c.memory[c.reg.named.a1:c.reg.named.a1 + c.reg.named.a2]))
+			case 94:
+				// exit_group(error_code)
+				fmt.eprintfln("Program exited with code %v.", c.reg.named.a0)
+				return
+			case:
+				fmt.panicf("unhandled ecall: %v", c.reg.nth[17])
+			}
+		case .jal:
+			c.reg.nth[ins.rd] = c.pc + 4
+			c.pc += u64(i64(ins.imm))
+			continue
+		case .ld:
+			c.reg.nth[ins.rd], _ = endian.get_u64(
+				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
+				.Little,
+			)
+		case .sd:
+			endian.put_u64(
+				c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):],
+				.Little,
+				c.reg.nth[ins.rs2],
+			)
+		case:
+			fmt.panicf("unhandled instruction: %v", ins)
+		}
+
+		c.pc += offset
+	}
+}
+
+cpu_dump :: proc(c: ^CPU) {
+	fmt.printf("pc=%v ", c.pc)
+	for i in 0 ..< 32 {
+		fmt.printf("x%v=%v ", i, c.reg.nth[i])
+	}
+	fmt.println()
 }
 
 // https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html
@@ -77,7 +202,7 @@ decode_ins :: proc(ins: u32) -> Ins {
 		}
 	case 0b0010111:
 		out.rd = ins_u.rd
-		out.imm = i32(ins_u.imm)
+		out.imm = i32(u32(ins_u.imm) << 12)
 		out.op = .auipc
 	case 0b1110011:
 		if ins_i.funct3 == 0b000 && ins_i.imm == 0b000000000000 {
@@ -202,7 +327,9 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 	opcode := ins & 0b11
 	funct3 := (ins >> 13) & 0b111
 
-	if opcode == 0b01 && funct3 == 0b011 && (ins >> 7) & 0b11111 == 2 {
+	if ins == 0 {
+		// invalid
+	} else if opcode == 0b01 && funct3 == 0b011 && (ins >> 7) & 0b11111 == 2 {
 		imm := u32((ins >> 12) & 0b1) << 9
 		imm |= u32((ins >> 3) & 0b111) << 7
 		imm |= u32((ins >> 5) & 0b1) << 6
@@ -229,6 +356,7 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 	} else if opcode == 0b10 && funct3 == 0b100 {
 		bit12 := (ins >> 12) & 0b1
 		out.rs1 = u8((ins >> 7) & 0b11111)
+		out.rd = out.rs1
 		out.rs2 = u8((ins >> 2) & 0b11111)
 
 		if bit12 == 0 {
@@ -320,7 +448,12 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 }
 
 disassemble :: proc(ins: Ins, addr: u64) {
-	fmt.printf("%8x:  %08x   ", addr, ins.raw)
+	fmt.printf("%8x:  ", addr)
+	if ins.is_c {
+		fmt.printf("%04x       ", ins.raw)
+	} else {
+		fmt.printf("%08x   ", ins.raw)
+	}
 
 	target := addr + u64(i64(ins.imm))
 
