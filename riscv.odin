@@ -20,17 +20,20 @@ main :: proc() {
 		fmt.panicf("failed to load executable")
 	}
 
+	cpu := new_cpu()
+
 	if os.args[1] == "dis" {
+		copy(cpu.memory[exe.base_address:], exe.data)
+
 		pos := exe.code_start
 		for pos < exe.code_start + exe.code_size {
-			ins, offset := decode(exe.data[pos:])
-			disassemble(ins, pos + exe.base_address)
-			pos += offset
+			ins := decode(&cpu, pos + exe.base_address)
+			disassemble(ins^, pos + exe.base_address)
+			pos += u64(ins.size)
 		}
 		return
 	}
 
-	cpu := new_cpu()
 	cpu_execute(&cpu, &exe)
 }
 
@@ -38,6 +41,8 @@ MEMORY_SIZE :: 1 << 20
 
 CPU :: struct {
 	memory: []byte,
+	// riscv lets us cache all instructions until FENCE.I instruction
+	cache:  []Ins,
 	pc:     u64,
 	reg:    struct #raw_union {
 		nth:   [32]u64,
@@ -65,7 +70,7 @@ CPU :: struct {
 }
 
 new_cpu :: proc() -> CPU {
-	return CPU{memory = make([]byte, MEMORY_SIZE)}
+	return CPU{memory = make([]byte, MEMORY_SIZE), cache = make([]Ins, MEMORY_SIZE)}
 }
 
 // https://instructionsets.com/risc-v/
@@ -77,13 +82,19 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 
 	for {
 		c.reg.named.zero = 0
-		ins, offset := decode(c.memory[c.pc:])
+
+		ins := &c.cache[c.pc]
+		if ins.op == .Invalid {
+			ins = decode(c, c.pc)
+		}
 
 		#partial switch ins.op {
 		case .add, .c_add:
 			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + c.reg.nth[ins.rs2]
 		case .addi, .c_addi:
 			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] + u64(i64(ins.imm))
+		case .andi:
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] & u64(i64(ins.imm))
 		case .auipc:
 			c.reg.nth[ins.rd] = c.pc + u64(i64(ins.imm))
 		case .addiw:
@@ -168,7 +179,7 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 			continue
 		case .lbu:
 			c.reg.nth[ins.rd] = u64(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm))])
-		case .ld:
+		case .ld, .c_ld:
 			v, _ := endian.get_u64(c.memory[c.reg.nth[ins.rs1] + u64(i64(ins.imm)):], .Little)
 			c.reg.nth[ins.rd] = v
 		case .lw, .c_lw:
@@ -185,7 +196,7 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 				c.reg.nth[ins.rs2],
 			)
 		case .slli, .c_slli:
-			c.reg.nth[ins.rd] <<= u64(ins.imm)
+			c.reg.nth[ins.rd] = c.reg.nth[ins.rs1] << u64(ins.imm)
 		case .slliw:
 			c.reg.nth[ins.rd] = u64(i64(c.reg.nth[ins.rs1] << u32(ins.imm)))
 		case .srliw:
@@ -214,7 +225,7 @@ cpu_execute :: proc(c: ^CPU, exe: ^Executable) {
 			fmt.panicf("unhandled instruction: %v", ins)
 		}
 
-		c.pc += offset
+		c.pc += u64(ins.size)
 	}
 }
 
@@ -227,22 +238,29 @@ cpu_dump :: proc(c: ^CPU) {
 }
 
 // https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html
-decode :: proc(b: []byte) -> (out: Ins, offset: u64) {
-	if b[0] & 0b11 != 0b11 {
-		ins, ok := endian.get_u16(b, .Little)
-		if !ok do fmt.panicf("failed to read instruction")
-		return decode_c_ins(ins), 2
-	} else {
-		ins, ok := endian.get_u32(b, .Little)
-		if !ok do fmt.panicf("failed to read instruction")
-		return decode_ins(ins), 4
+decode :: proc(c: ^CPU, pc: u64) -> ^Ins {
+	s := &c.cache[pc]
+	if s.op != .Invalid {
+		return s
 	}
+
+	if c.memory[pc] & 0b11 != 0b11 {
+		ins, ok := endian.get_u16(c.memory[pc:], .Little)
+		if !ok do fmt.panicf("failed to read instruction")
+		s^ = decode_c_ins(ins)
+	} else {
+		ins, ok := endian.get_u32(c.memory[pc:], .Little)
+		if !ok do fmt.panicf("failed to read instruction")
+		s^ = decode_ins(ins)
+	}
+
+	return s
 }
 
 decode_ins :: proc(ins: u32) -> Ins {
 	out := Ins {
 		op   = .Invalid,
-		is_c = false,
+		size = 4,
 		raw  = ins,
 	}
 	ins_i := transmute(InsI)ins
@@ -405,7 +423,7 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 	out := Ins {
 		op   = .Invalid,
 		raw  = u32(ins),
-		is_c = true,
+		size = 2,
 	}
 	opcode := ins & 0b11
 	funct3 := (ins >> 13) & 0b111
@@ -529,6 +547,7 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 		out.op = .c_j
 	} else if opcode == 0b10 && funct3 == 0b000 {
 		out.rd = u8((ins >> 7) & 0b11111)
+		out.rs1 = out.rd
 		out.imm = i32(((ins >> 7) & 0b100000) | ((ins >> 2) & 0b11111))
 		out.op = .c_slli
 	} else if opcode == 0b01 && funct3 == 0b100 {
@@ -584,7 +603,13 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 		)
 		out.rs1 = u8(8 + (ins >> 7) & 0b111)
 		out.rd = u8(8 + (ins >> 2) & 0b111)
+		out.rs2 = out.rd
 		out.op = .c_sw
+	} else if opcode == 0b00 && funct3 == 0b011 {
+		out.imm = i32((u32((ins >> 5) & 0b11) << 6) | (u32((ins >> 10) & 0b111) << 3))
+		out.rs1 = u8(8 + (ins >> 7) & 0b111)
+		out.rd = u8(8 + (ins >> 2) & 0b111)
+		out.op = .c_ld
 	}
 
 	return out
@@ -592,7 +617,7 @@ decode_c_ins :: proc(ins: u16) -> Ins {
 
 disassemble :: proc(ins: Ins, addr: u64) {
 	fmt.printf("%8x:  ", addr)
-	if ins.is_c {
+	if ins.size == 2 {
 		fmt.printf("%04x       ", ins.raw)
 	} else {
 		fmt.printf("%08x   ", ins.raw)
@@ -741,6 +766,8 @@ disassemble :: proc(ins: Ins, addr: u64) {
 		fmt.printfln("c.andi %v,%v", REGS[ins.rd], ins.imm)
 	case .c_subw:
 		fmt.printfln("c.subw %v,%v", REGS[ins.rs1], REGS[ins.rs2])
+	case .c_ld:
+		fmt.printfln("c.ld %v,%v(%v)", REGS[ins.rd], ins.imm, REGS[ins.rs1])
 	}
 }
 
@@ -750,12 +777,12 @@ REGS := []string {"zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0",
                   "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3",
                   "t4", "t5", "t6"}
 
-Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui, slliw, c_xor, srliw, c_lui, c_and, c_lw, c_addw, c_sw, c_andi, c_subw }
+Op :: enum { Invalid, c_sdsp, c_addi16sp, c_addi4spn, c_jr, c_mv, c_ebreak, c_jalr, c_add, c_ldsp, c_nop, c_addi, c_li, c_addiw, c_bnez, c_beqz, c_j, c_slli, c_srli, addi, slli, sltiu, xori, srli, andi, auipc, ecall, beq, bne, blt, bge, bltu, bgeu, add, mul, sub, sll, div, srl, sra, divu, rem, remu, jal, sb, sw, sd, ld, lw, lbu, mulw, sllw, divw, srlw, sraw, divuw, remw, remuw, addiw, lui, slliw, c_xor, srliw, c_lui, c_and, c_lw, c_addw, c_sw, c_andi, c_subw, c_ld }
 //odinfmt: enable
 
 Ins :: struct {
 	op:   Op,
-	is_c: bool,
+	size: u8,
 	raw:  u32,
 	rd:   u8,
 	rs1:  u8,
